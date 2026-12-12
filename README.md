@@ -163,6 +163,13 @@ the relay instead (`relay.go`):
   so no quota is spent on second copies.
 - **Probing with live queries.** A down resolver gets a copy of a live query
   every `RelayProbeInterval` and is back in service on its first answer.
+- **Name length learned per resolver.** A resolver (or the network in front
+  of it) that loses long query names while it answers shorter ones gets a
+  name limit after 4 such losses in a row, just below the longest lost name
+  and never below the longest name it answered. Longer names go to the other
+  resolvers; it keeps carrying short ones, because those losses do not lower
+  its rate cap. One longer name every 30s retests it, and an answer lifts the
+  limit. With no resolver known to pass a name, the name is sent as before.
 - **Fanout.** `SpreadCount` sends every query to several resolvers (`-1`: all)
   and keeps the first answer.
 
@@ -297,6 +304,7 @@ mgr.AddResolver(multidns.ResolverConfig{
 | `PacingMaxWait` | 0 | When set, how long a relayed query waits for a resolver under its cap before it is sent anyway. 0 sends at once to the resolver with the most capacity left. |
 | `RelayProbeInterval` | 1s | How often a down resolver gets a copy of a live query. |
 | `RelayTick` | 10ms | Timer of the relay's timeouts, hedges and pacing. |
+| `DisableNameLearning` | false | Turn off the per-resolver query name length limit the relay learns. |
 | `Logger` | no-op | Adapter to your logging system; `log/slog`-friendly shape. |
 
 ### `ResolverConfig`

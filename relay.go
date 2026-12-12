@@ -54,6 +54,7 @@ type flight struct {
 	tried       []*resolverState
 	done        bool
 	lastResp    []byte
+	nameLen     int // question name length (namelimit.go)
 }
 
 func (f *flight) hasTried(rs *resolverState) bool {
@@ -134,6 +135,9 @@ func (r *relay) Submit(wire []byte, deliver func([]byte)) error {
 		deliver:  deliver,
 		created:  now,
 		deadline: now.Add(r.opts.DefaultDeadline),
+	}
+	if !r.opts.DisableNameLearning {
+		f.nameLen = qnameLen(wire)
 	}
 	r.dispatch(f, now)
 	return nil
@@ -233,6 +237,7 @@ func (r *relay) pick(f *flight, now time.Time, force bool) (*resolverState, bool
 			return nil, false
 		}
 	}
+	eligible = r.byNameLimit(eligible, f.nameLen, now)
 
 	if r.opts.LoadBalance == LBAuto {
 		return r.pickAuto(eligible, now, force)
@@ -409,9 +414,20 @@ func (r *relay) complete(a *attempt, resp []byte, err error) {
 			kind = failOther // FORMERR, NOTIMP, ...: the answer of the query itself
 		}
 	}
-	rs.recordOutcome(now, kind, now.Sub(a.sent), nil, !a.overCap)
-
 	f := a.flight
+	// a loss of a name longer than any this resolver answered may be its name
+	// limit, not its rate limit: it does not lower the rate cap
+	teach := !a.overCap && !rs.names.unproven(f.nameLen)
+	rs.recordOutcome(now, kind, now.Sub(a.sent), nil, teach)
+
+	if f.nameLen > 0 {
+		switch {
+		case kind == failNone:
+			rs.names.answered(f.nameLen)
+		case (kind == failTimeout || kind == failNetwork || kind == failRateLimit) && !a.overCap:
+			rs.names.lost(f.nameLen)
+		}
+	}
 	f.mu.Lock()
 	f.outstanding--
 	if f.done {

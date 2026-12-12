@@ -112,6 +112,8 @@ type resolverState struct {
 	sent      atomic.Int64
 	lastProbe atomic.Int64
 	lastSend  atomic.Int64
+	// names: the learned query name length limit (namelimit.go)
+	names nameLimit
 
 	recentReqs slidingCounter
 	recentOK   slidingCounter

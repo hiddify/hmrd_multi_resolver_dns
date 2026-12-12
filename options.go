@@ -134,6 +134,11 @@ type Options struct {
 	RelayProbeInterval time.Duration
 	RelayTick          time.Duration
 
+	// The relay learns, per resolver, the query name length past which its
+	// queries are lost, and sends longer names to resolvers that pass them
+	// (namelimit.go). DisableNameLearning turns it off.
+	DisableNameLearning bool
+
 	Logger Logger
 }
 
