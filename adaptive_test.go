@@ -104,9 +104,19 @@ func TestAdaptiveHedgingAfterLoss(t *testing.T) {
 	if d := time.Since(start); d < 500*time.Millisecond {
 		t.Fatalf("a resolver with no loss history was hedged early: %s", d)
 	}
-	for _, st := range m.Stats() {
-		if st.ID == dropID && st.TimeoutCount != 1 {
-			t.Fatalf("the first loss was not charged: %+v", st)
+	// the loss and the hedge come at the same moment: the answer may be there first
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var dropper ResolverStat
+		for _, st := range m.Stats() {
+			if st.ID == dropID {
+				dropper = st
+			}
+		}
+		if dropper.TimeoutCount == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the first loss was not charged: %+v", dropper)
 		}
 	}
 	// query 2 goes to ok first; query 3 to the dropper again, now known lossy
