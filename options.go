@@ -128,8 +128,14 @@ type Options struct {
 	// retransmits. RelayProbeInterval is how often a down resolver gets a copy of
 	// a live query (default 1s). RelayTick is the timer of timeouts, hedges
 	// and pacing (default 10ms).
-	MaxAttempts        int
-	SpreadCount        int
+	MaxAttempts int
+	SpreadCount int
+	// Duplicate is how many times one query may be sent, copies included
+	// (default 1), and has every answer delivered: for a DNS tunnel whose
+	// server answers each query with its next packet. The relay sends as many
+	// copies as bring new data, none at rest, each to the resolver without a
+	// rate cap that answers best (duplicate.go).
+	Duplicate          int
 	PacingMaxWait      time.Duration
 	RelayProbeInterval time.Duration
 	RelayTick          time.Duration

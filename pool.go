@@ -296,6 +296,11 @@ func (p *pool) resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 		}
 	}
 
+	// the sockets have the caller's deadline too, and may see it pass before ctx does: the caller
+	// is to read that it ran out of time, not an i/o timeout
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return nil, errors.Join(ErrAllResolversFailed, context.DeadlineExceeded)
+	}
 	if lastErr == nil {
 		lastErr = ErrAllResolversFailed
 	}
@@ -303,7 +308,8 @@ func (p *pool) resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 }
 
 func (p *pool) attempt(ctx context.Context, c *resolverState, q *dns.Msg) (*dns.Msg, error, bool) {
-	attemptCtx, cancel := capContext(ctx, c.attemptTimeout())
+	timeout := c.attemptTimeout()
+	attemptCtx, cancel := capContext(ctx, timeout)
 	start := time.Now()
 	c.inflight.Add(1)
 	c.sent.Add(1)
@@ -318,8 +324,9 @@ func (p *pool) attempt(ctx context.Context, c *resolverState, q *dns.Msg) (*dns.
 	// route to failTimeout and eventually drive a healthy resolver to the
 	// down state. Distinguishing here, where we still have access to the
 	// parent ctx, is the only reliable place. A hedged attempt that lost to
-	// another resolver's answer ends the same way.
-	if errors.Is(ctx.Err(), context.Canceled) {
+	// another resolver's answer ends the same way, unless it had all its time:
+	// the hedge starts as that ends, and its answer may come first.
+	if errors.Is(ctx.Err(), context.Canceled) && (timeout <= 0 || latency < timeout) {
 		return nil, ctx.Err(), false
 	}
 

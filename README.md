@@ -172,8 +172,13 @@ the relay instead (`relay.go`):
   limit. With no resolver known to pass a name, the name is sent as before.
 - **Fanout.** `SpreadCount` sends every query to several resolvers (`-1`: all)
   and keeps the first answer.
+- **Duplicate.** For a DNS tunnel, whose server answers each query with its next
+  packet: `Duplicate` sends a query up to that many times and delivers every
+  answer that is new. It sends as many copies as bring data and none at rest,
+  a quarter of a round trip apart, each to the resolver without a rate cap that
+  answers best, which may be the one the query went to.
 
-The first answer wins and later ones are dropped. A query no resolver
+The first answer wins and later ones are dropped, except with `Duplicate`. A query no resolver
 answered gets the last error answer, or `SERVFAIL`, so the client can retry.
 
 ```go
@@ -301,6 +306,7 @@ mgr.AddResolver(multidns.ResolverConfig{
 | `DisableAdaptiveTimeout` | false | Always use the resolver's full `Timeout` per attempt. |
 | `MaxAttempts` | 3 | Resolvers one relayed query is sent to, retries and hedges included. |
 | `SpreadCount` | 1 | Copies of every relayed query sent at once to different resolvers; `-1` sends to all. |
+| `Duplicate` | 1 | How many times one relayed query may be sent, copies included; every new answer is delivered. For DNS tunnels. |
 | `PacingMaxWait` | 0 | When set, how long a relayed query waits for a resolver under its cap before it is sent anyway. 0 sends at once to the resolver with the most capacity left. |
 | `RelayProbeInterval` | 1s | How often a down resolver gets a copy of a live query. |
 | `RelayTick` | 10ms | Timer of the relay's timeouts, hedges and pacing. |

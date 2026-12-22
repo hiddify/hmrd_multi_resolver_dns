@@ -31,9 +31,11 @@ import (
 //     answered within its hedge delay is also sent to another resolver;
 //   - a resolver that is down receives a copy of a live query every
 //     RelayProbeInterval, and returns to service on its first answer;
-//   - SpreadCount sends every query to several resolvers at once (fanout).
+//   - SpreadCount sends every query to several resolvers at once (fanout);
+//   - Duplicate sends copies of a query while they bring data (duplicate.go).
 //
-// The first answer wins; later ones are dropped. A query that every attempt
+// The first answer wins; later ones are dropped, except with Duplicate, where
+// each may carry data of its own. A query that every attempt
 // failed is answered with the last error response, so the client can retry.
 
 var errShortPacket = errors.New("multidns: packet too short for a DNS message")
@@ -55,8 +57,18 @@ type flight struct {
 	done        bool
 	lastResp    []byte
 	nameLen     int // question name length (namelimit.go)
+
+	// with Duplicate (duplicate.go)
+	copies  int      // copies on their way, not counted in outstanding
+	queued  bool     // waiting for capacity
+	failed  bool     // every attempt failed, and the client was told
+	answers []uint64 // hashes of the answers delivered
+	// a copy's answer came before the query's own, with early bytes of data
+	overtaken bool
+	early     int
 }
 
+// hasTried reports whether f was sent to rs. Call it with f.mu held.
 func (f *flight) hasTried(rs *resolverState) bool {
 	for _, t := range f.tried {
 		if t == rs {
@@ -64,6 +76,14 @@ func (f *flight) hasTried(rs *resolverState) bool {
 		}
 	}
 	return false
+}
+
+// wasTried is hasTried for a caller that does not hold f.mu: an answer that comes in meanwhile
+// may add an attempt from another goroutine.
+func (f *flight) wasTried(rs *resolverState) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hasTried(rs)
 }
 
 type attempt struct {
@@ -75,6 +95,7 @@ type attempt struct {
 	hedgeAfter time.Duration
 	hedged     bool
 	probe      bool
+	copy       bool // see duplicate.go
 	// overCap: sent past the resolver's rate cap (overflow); its refusal
 	// does not lower the cap
 	overCap bool
@@ -93,11 +114,17 @@ type relay struct {
 	waiting []*flight
 
 	rr atomic.Uint64
+
+	gain *copyGain // nil without Duplicate
 }
 
 func newRelay(m *Manager) *relay {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &relay{m: m, opts: &m.opts, ctx: ctx, cancel: cancel}
+	r := &relay{m: m, opts: &m.opts, ctx: ctx, cancel: cancel}
+	if m.opts.Duplicate > 1 {
+		r.gain = newCopyGain(m.opts.Duplicate - 1)
+	}
+	return r
 }
 
 func (r *relay) start() {
@@ -119,7 +146,8 @@ func (r *relay) close() {
 }
 
 // Submit sends a raw DNS query through the pool. deliver receives the answer
-// (with the client's ID) once, from a relay goroutine; it must not block.
+// (with the client's ID) from a relay goroutine: once, or with Duplicate once
+// for each answer, possibly at the same time. It must not block.
 func (r *relay) Submit(wire []byte, deliver func([]byte)) error {
 	if len(wire) < 12 {
 		return errShortPacket
@@ -166,6 +194,7 @@ func (r *relay) dispatch(f *flight, now time.Time) {
 		}
 		r.send(f, other, now, false, false)
 	}
+	r.sendCopies(f, rs, now)
 	r.probeDown(f, now)
 }
 
@@ -184,7 +213,7 @@ func (r *relay) spread() int {
 // its answer can win and returns the resolver to service.
 func (r *relay) probeDown(f *flight, now time.Time) {
 	for _, rs := range r.m.pool.snapshot() {
-		if rs.currentState() != stateDown || f.hasTried(rs) {
+		if rs.currentState() != stateDown || f.wasTried(rs) {
 			continue
 		}
 		last := rs.lastProbe.Load()
@@ -200,7 +229,7 @@ func (r *relay) probeDown(f *flight, now time.Time) {
 
 func (r *relay) hasEligible(f *flight) bool {
 	for _, rs := range r.m.pool.snapshot() {
-		if rs.currentState() != stateDown && !f.hasTried(rs) {
+		if rs.currentState() != stateDown && !f.wasTried(rs) {
 			return true
 		}
 	}
@@ -340,23 +369,23 @@ func (r *relay) order(eligible []*resolverState) []*resolverState {
 
 // send starts one attempt of f on rs.
 func (r *relay) send(f *flight, rs *resolverState, now time.Time, probe, overCap bool) {
-	a := &attempt{
-		flight:     f,
-		rs:         rs,
-		sent:       now,
-		timeout:    rs.attemptTimeout(),
-		hedgeAfter: rs.hedgeDelay(),
-		probe:      probe,
-		overCap:    overCap || probe,
-	}
 	f.mu.Lock()
 	f.outstanding++
 	if !probe {
 		f.attempts++
 	}
 	f.tried = append(f.tried, rs)
-	wire := append([]byte(nil), f.wire...)
 	f.mu.Unlock()
+	r.transmit(&attempt{flight: f, rs: rs, probe: probe, overCap: overCap || probe}, now)
+}
+
+// transmit sends a's query to a's resolver.
+func (r *relay) transmit(a *attempt, now time.Time) {
+	rs := a.rs
+	a.sent = now
+	a.timeout = rs.attemptTimeout()
+	a.hedgeAfter = rs.hedgeDelay()
+	wire := append([]byte(nil), a.flight.wire...)
 	rs.inflight.Add(1)
 	rs.sent.Add(1)
 	rs.lastSend.Store(now.UnixNano())
@@ -428,8 +457,15 @@ func (r *relay) complete(a *attempt, resp []byte, err error) {
 			rs.names.lost(f.nameLen)
 		}
 	}
-	f.mu.Lock()
-	f.outstanding--
+	if r.gain != nil {
+		if r.completeCopied(a, resp, kind == failNone || kind == failOther) {
+			return
+		}
+		f.mu.Lock()
+	} else {
+		f.mu.Lock()
+		f.outstanding--
+	}
 	if f.done {
 		f.mu.Unlock()
 		return
@@ -445,6 +481,7 @@ func (r *relay) complete(a *attempt, resp []byte, err error) {
 	}
 	canRetry := f.attempts < r.opts.MaxAttempts && now.Before(f.deadline)
 	outstanding := f.outstanding
+	copies := f.copies
 	f.mu.Unlock()
 
 	if canRetry {
@@ -457,7 +494,7 @@ func (r *relay) complete(a *attempt, resp []byte, err error) {
 			return
 		}
 	}
-	if outstanding == 0 {
+	if outstanding == 0 && copies == 0 { // else the last copy ends it
 		r.fail(f)
 	}
 }
@@ -476,7 +513,7 @@ func (r *relay) fail(f *flight) {
 		f.mu.Unlock()
 		return
 	}
-	f.done = true
+	f.done, f.failed = true, true
 	resp := f.lastResp
 	f.mu.Unlock()
 	if resp == nil {
@@ -494,6 +531,9 @@ func (r *relay) fail(f *flight) {
 }
 
 func (r *relay) enqueue(f *flight) {
+	f.mu.Lock()
+	f.queued = true
+	f.mu.Unlock()
 	r.waitMu.Lock()
 	r.waiting = append(r.waiting, f)
 	r.waitMu.Unlock()
@@ -557,6 +597,9 @@ func (r *relay) sweep(now time.Time) {
 			}
 			continue
 		}
+		f.mu.Lock()
+		f.queued = false
+		f.mu.Unlock()
 		r.send(f, rs, now, false, overCap)
 	}
 	if len(still) > 0 {
@@ -700,7 +743,7 @@ func (d *dgram) scan(now time.Time) (expired, hedges []*attempt) {
 			expired = append(expired, a)
 			continue
 		}
-		if !a.hedged && !a.probe && age >= a.hedgeAfter && a.hedgeAfter < a.timeout {
+		if !a.hedged && !a.probe && !a.copy && age >= a.hedgeAfter && a.hedgeAfter < a.timeout {
 			a.hedged = true
 			hedges = append(hedges, a)
 		}
