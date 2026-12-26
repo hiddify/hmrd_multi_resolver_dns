@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -15,6 +16,55 @@ import (
 
 // streamIdle closes a TCP or DoT connection nothing was asked on for this long.
 const streamIdle = 30 * time.Second
+
+const (
+	// maxStreams is how many connections a TCP or DoT resolver gets, and
+	// streamShare how many questions wait on each before the next is opened. A
+	// public resolver answers one connection from one machine, with a limit of
+	// its own: through one connection 1.1.1.1 gave a tunnel a seventh of what
+	// many gave.
+	maxStreams  = 8
+	streamShare = 8
+)
+
+// streamPool asks a resolver over up to maxStreams connections.
+type streamPool struct {
+	streams [maxStreams]streamUpstream
+	waiting [maxStreams]atomic.Int32
+}
+
+func newStreamPool(like *streamUpstream) *streamPool {
+	p := &streamPool{}
+	for i := range p.streams {
+		s := &p.streams[i]
+		s.addr, s.dial, s.tlsConfig, s.tlsClient, s.timeout = like.addr, like.dial, like.tlsConfig, like.tlsClient, like.timeout
+	}
+	return p
+}
+
+func (p *streamPool) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	best := 0
+	for i := range p.waiting { // the first with room, else the one with the fewest
+		n := p.waiting[i].Load()
+		if n < streamShare {
+			best = i
+			break
+		}
+		if n < p.waiting[best].Load() {
+			best = i
+		}
+	}
+	p.waiting[best].Add(1)
+	defer p.waiting[best].Add(-1)
+	return p.streams[best].Exchange(ctx, q)
+}
+
+func (p *streamPool) Close() error {
+	for i := range p.streams {
+		_ = p.streams[i].Close()
+	}
+	return nil
+}
 
 // streamUpstream asks over one long-lived TCP or TLS connection, any number of
 // questions at once (RFC 7766 pipelining). A connection for each question costs

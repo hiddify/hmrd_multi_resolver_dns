@@ -31,7 +31,7 @@ func (l *countingListener) Accept() (net.Conn, error) {
 	return conn, err
 }
 
-// Every question to a TCP or DoT resolver goes over one connection, many at once, and one the
+// The questions to a TCP or DoT resolver go over a few kept connections, many at once, and one the
 // resolver closed is replaced without losing a question.
 func TestH_StreamResolverKeepsItsConnection(t *testing.T) {
 	for _, protocol := range []Protocol{ProtoTCP, ProtoDoT} {
@@ -87,17 +87,27 @@ func TestH_StreamResolverKeepsItsConnection(t *testing.T) {
 				}()
 			}
 			wg.Wait()
-			if n := listener.accepted.Load(); n != 1 {
-				t.Fatalf("%d connections for 100 questions", n)
+			opened := listener.accepted.Load()
+			if opened > maxStreams {
+				t.Fatalf("%d connections for 100 questions", opened)
+			}
+			for range 20 {
+				ask("later.t.example.")
+			}
+			if n := listener.accepted.Load(); n != opened {
+				t.Fatalf("%d connections, %d before the later questions", n, opened)
 			}
 			listener.mu.Lock()
-			_ = listener.conns[0].Close()
+			for _, conn := range listener.conns {
+				_ = conn.Close()
+			}
 			listener.mu.Unlock()
 			ask("again.t.example.")
-			if n := listener.accepted.Load(); n != 2 {
-				t.Fatalf("%d connections after the first was closed", n)
+			opened++
+			if n := listener.accepted.Load(); n != opened {
+				t.Fatalf("%d connections after all were closed, want %d", n, opened)
 			}
-			if protocol == ProtoDoT && handshakes.Load() != 2 {
+			if protocol == ProtoDoT && handshakes.Load() != opened {
 				t.Fatalf("%d handshakes", handshakes.Load())
 			}
 		})

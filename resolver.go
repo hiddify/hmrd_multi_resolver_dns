@@ -33,7 +33,7 @@ func newUpstream(cfg ResolverConfig) (upstream, error) {
 	case ProtoUDP:
 		return &datagramUpstream{addr: cfg.Address, dial: cfg.Dialer, timeout: timeout}, nil
 	case ProtoTCP:
-		return &streamUpstream{addr: cfg.Address, dial: cfg.Dialer, timeout: timeout}, nil
+		return newStreamPool(&streamUpstream{addr: cfg.Address, dial: cfg.Dialer, timeout: timeout}), nil
 	case ProtoDoT:
 		tlsCfg := cfg.TLSConfig
 		if tlsCfg == nil {
@@ -45,7 +45,7 @@ func newUpstream(cfg ResolverConfig) (upstream, error) {
 			c.ServerName = host
 			tlsCfg = c
 		}
-		return &streamUpstream{addr: cfg.Address, dial: cfg.Dialer, tlsConfig: tlsCfg, tlsClient: cfg.TLSClient, timeout: timeout}, nil
+		return newStreamPool(&streamUpstream{addr: cfg.Address, dial: cfg.Dialer, tlsConfig: tlsCfg, tlsClient: cfg.TLSClient, timeout: timeout}), nil
 	case ProtoDoH:
 		return newDoHUpstream(cfg, timeout)
 	default:
