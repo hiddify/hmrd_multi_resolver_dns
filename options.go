@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"net/http"
 	"time"
 )
 
@@ -36,16 +37,24 @@ const (
 // for DoH, so an embedder (e.g. hiddify-sing-box) can route DNS through a tunnel.
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
+// TLSClientFunc does the TLS handshake of a DoT connection in place of
+// crypto/tls, for a ClientHello that looks like a browser's.
+type TLSClientFunc func(ctx context.Context, conn net.Conn, config *tls.Config) (net.Conn, error)
+
 // ResolverConfig describes a single upstream resolver.
 type ResolverConfig struct {
-	Name       string
-	Protocol   Protocol
-	Address    string
-	Timeout    time.Duration
-	TLSConfig  *tls.Config
-	Dialer     DialFunc
-	Weight     int
-	InitialRPM int
+	Name      string
+	Protocol  Protocol
+	Address   string
+	Timeout   time.Duration
+	TLSConfig *tls.Config
+	Dialer    DialFunc
+	TLSClient TLSClientFunc
+	// RoundTripper asks a DoH resolver, in place of an http.Transport over
+	// Dialer.
+	RoundTripper http.RoundTripper
+	Weight       int
+	InitialRPM   int
 }
 
 // Options configures a Manager.

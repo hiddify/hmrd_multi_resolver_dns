@@ -31,9 +31,9 @@ func newUpstream(cfg ResolverConfig) (upstream, error) {
 	}
 	switch cfg.Protocol {
 	case ProtoUDP:
-		return newDNSClientUpstream("udp", cfg, timeout, nil)
+		return &datagramUpstream{addr: cfg.Address, dial: cfg.Dialer, timeout: timeout}, nil
 	case ProtoTCP:
-		return newDNSClientUpstream("tcp", cfg, timeout, nil)
+		return &streamUpstream{addr: cfg.Address, dial: cfg.Dialer, timeout: timeout}, nil
 	case ProtoDoT:
 		tlsCfg := cfg.TLSConfig
 		if tlsCfg == nil {
@@ -45,7 +45,7 @@ func newUpstream(cfg ResolverConfig) (upstream, error) {
 			c.ServerName = host
 			tlsCfg = c
 		}
-		return newDNSClientUpstream("tcp-tls", cfg, timeout, tlsCfg)
+		return &streamUpstream{addr: cfg.Address, dial: cfg.Dialer, tlsConfig: tlsCfg, tlsClient: cfg.TLSClient, timeout: timeout}, nil
 	case ProtoDoH:
 		return newDoHUpstream(cfg, timeout)
 	default:
@@ -53,87 +53,42 @@ func newUpstream(cfg ResolverConfig) (upstream, error) {
 	}
 }
 
-// dnsClientUpstream wraps a *dns.Client for UDP/TCP/DoT.
-type dnsClientUpstream struct {
-	client *dns.Client
-	addr   string
-	dialer DialFunc
+// datagramUpstream asks over UDP, from a socket of its own for each question.
+// The relay does not use it: it has long-lived sockets (dgram).
+type datagramUpstream struct {
+	addr    string
+	dial    DialFunc
+	timeout time.Duration
 }
 
-func newDNSClientUpstream(net string, cfg ResolverConfig, timeout time.Duration, tlsCfg *tls.Config) (*dnsClientUpstream, error) {
-	c := &dns.Client{
-		Net:          net,
-		Timeout:      timeout,
-		ReadTimeout:  timeout,
-		WriteTimeout: timeout,
-		DialTimeout:  timeout,
-		TLSConfig:    tlsCfg,
-	}
-	return &dnsClientUpstream{
-		client: c,
-		addr:   cfg.Address,
-		dialer: cfg.Dialer,
-	}, nil
-}
-
-func (u *dnsClientUpstream) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
-	if u.dialer == nil {
-		resp, _, err := u.client.ExchangeContext(ctx, q, u.addr)
+func (u *datagramUpstream) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	client := &dns.Client{Net: "udp", Timeout: u.timeout}
+	if u.dial == nil {
+		resp, _, err := client.ExchangeContext(ctx, q, u.addr)
 		return resp, err
 	}
-	dialNet := "udp"
-	switch u.client.Net {
-	case "tcp", "tcp-tls":
-		dialNet = "tcp"
-	}
-	rawConn, err := u.dialer(ctx, dialNet, u.addr)
+	raw, err := u.dial(ctx, "udp", u.addr)
 	if err != nil {
 		return nil, err
 	}
-	var c net.Conn = rawConn
-	if u.client.Net == "tcp-tls" {
-		host, _, _ := net.SplitHostPort(u.addr)
-		tlsCfg := u.client.TLSConfig
-		if tlsCfg == nil {
-			tlsCfg = &tls.Config{ServerName: host}
-		} else if tlsCfg.ServerName == "" {
-			cloned := tlsCfg.Clone()
-			cloned.ServerName = host
-			tlsCfg = cloned
-		}
-		tlsConn := tls.Client(rawConn, tlsCfg)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			rawConn.Close()
-			return nil, err
-		}
-		c = tlsConn
+	conn := &dns.Conn{Conn: raw}
+	defer conn.Close()
+	// without the size the query announces, ReadMsg cuts an answer at 512 bytes
+	if opt := q.IsEdns0(); opt != nil && opt.UDPSize() >= dns.MinMsgSize {
+		conn.UDPSize = opt.UDPSize()
 	}
-	dconn := &dns.Conn{Conn: c}
-	defer dconn.Close()
-	// Honor the query's EDNS0 UDP buffer size when the caller advertised
-	// one; otherwise dns.Conn.ReadMsg caps UDP reads at MinMsgSize (512),
-	// which would silently truncate large responses on the custom-dialer
-	// path. The non-custom path goes through dns.Client which does this
-	// for us.
-	if u.client.Net == "udp" {
-		if opt := q.IsEdns0(); opt != nil {
-			if size := opt.UDPSize(); size >= dns.MinMsgSize {
-				dconn.UDPSize = size
-			}
-		}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = raw.SetDeadline(deadline)
+	} else {
+		_ = raw.SetDeadline(time.Now().Add(u.timeout))
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = c.SetDeadline(dl)
-	} else if u.client.Timeout > 0 {
-		_ = c.SetDeadline(time.Now().Add(u.client.Timeout))
-	}
-	if err := dconn.WriteMsg(q); err != nil {
+	if err := conn.WriteMsg(q); err != nil {
 		return nil, err
 	}
-	return dconn.ReadMsg()
+	return conn.ReadMsg()
 }
 
-func (u *dnsClientUpstream) Close() error { return nil }
+func (u *datagramUpstream) Close() error { return nil }
 
 // dohUpstream is an RFC 8484 DNS-over-HTTPS client.
 type dohUpstream struct {
@@ -149,15 +104,18 @@ func newDoHUpstream(cfg ResolverConfig, timeout time.Duration) (*dohUpstream, er
 	if u.Scheme != "https" && u.Scheme != "http" {
 		return nil, fmt.Errorf("multidns: DoH endpoint must be http(s), got %q", u.Scheme)
 	}
-	tr := &http.Transport{
-		ForceAttemptHTTP2:   true,
-		IdleConnTimeout:     30 * time.Second,
-		TLSHandshakeTimeout: timeout,
-		TLSClientConfig:     cfg.TLSConfig,
-	}
-	if cfg.Dialer != nil {
-		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return cfg.Dialer(ctx, network, addr)
+	tr := cfg.RoundTripper
+	if tr == nil {
+		dial := cfg.Dialer
+		if dial == nil {
+			dial = new(net.Dialer).DialContext
+		}
+		tr = &http.Transport{
+			ForceAttemptHTTP2:   true,
+			IdleConnTimeout:     30 * time.Second,
+			TLSHandshakeTimeout: timeout,
+			TLSClientConfig:     cfg.TLSConfig,
+			DialContext:         dial,
 		}
 	}
 	return &dohUpstream{
@@ -206,8 +164,6 @@ func (u *dohUpstream) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error
 }
 
 func (u *dohUpstream) Close() error {
-	if t, ok := u.client.Transport.(*http.Transport); ok {
-		t.CloseIdleConnections()
-	}
+	u.client.CloseIdleConnections()
 	return nil
 }
