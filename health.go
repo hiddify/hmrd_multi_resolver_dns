@@ -134,6 +134,7 @@ type resolverState struct {
 	// nanoseconds. Stored atomically so candidate selection (sort) can read
 	// it without holding mu.
 	latencyEWMANanos atomic.Int64
+	fast             fastest // see choose
 	// latencyVarNanos is the smoothed mean deviation of the latency, as in
 	// TCP's RTTVAR: it makes the timeout grow for a server that holds some
 	// answers (a DNS tunnel server keeps polls until it has data).
@@ -195,6 +196,7 @@ func (rs *resolverState) recordOutcome(now time.Time, kind failKind, latency tim
 		rs.recentOK.add(now, 1)
 		rs.consecutiveFails.Store(0)
 		rs.updateLatencyEWMA(latency)
+		rs.fast.add(now, latency)
 		rs.mu.Lock()
 		rs.lastValid = now
 		rs.failingQuery = nil

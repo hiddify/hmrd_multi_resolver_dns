@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -290,12 +291,8 @@ func (r *relay) pick(f *flight, now time.Time, force bool) (*resolverState, bool
 	return nil, false
 }
 
-// pickAuto sends the query to the cheapest resolver with capacity under its
-// cap: the lowest latency, weighed by recent loss and, mildly, by queries in
-// flight, so equal resolvers share the load while a fast one is not traded
-// for a slow one (a resolver without a rate limit takes all it is sent). A
-// resolver not used for exploreInterval gets the query instead, so its
-// latency stays measured.
+// pickAuto sends the query to one of the best resolvers with capacity under its
+// cap (see choose).
 func (r *relay) pickAuto(eligible []*resolverState, now time.Time, force bool) (*resolverState, bool) {
 	unmeasured := bestLatency(eligible)
 	ready := make([]*resolverState, 0, len(eligible))
@@ -304,26 +301,13 @@ func (r *relay) pickAuto(eligible []*resolverState, now time.Time, force bool) (
 			ready = append(ready, rs)
 		}
 	}
-	rand.Shuffle(len(ready), func(i, j int) { ready[i], ready[j] = ready[j], ready[i] }) //nolint:gosec // ties
-	for _, rs := range ready {
-		last := rs.lastSend.Load()
-		if last != 0 && now.Sub(time.Unix(0, last)) > exploreInterval && rs.bucket.tryAcquire(now) {
-			return rs, false
-		}
-	}
 	for len(ready) > 0 {
-		best := 0
-		bestCost := ready[0].cost(unmeasured)
-		for i := 1; i < len(ready); i++ {
-			if c := ready[i].cost(unmeasured); c < bestCost {
-				best, bestCost = i, c
-			}
-		}
-		if ready[best].bucket.tryAcquire(now) {
-			return ready[best], false
+		best := choose(ready, now)
+		if best.bucket.tryAcquire(now) {
+			return best, false
 		}
 		// lost the token to another goroutine: drop it and look again
-		ready = append(ready[:best], ready[best+1:]...)
+		ready = slices.DeleteFunc(ready, func(rs *resolverState) bool { return rs == best })
 	}
 	if !force {
 		return nil, false

@@ -285,7 +285,7 @@ mgr.AddResolver(multidns.ResolverConfig{
 |---|---|---|
 | `DefaultDeadline` | 5s | Applied when the caller's `ctx` has no deadline. |
 | `DefaultResolverTimeout` | 2s | Per-attempt cap. Smaller than `DefaultDeadline` so failover fits inside one query. |
-| `LoadBalance` | `LBRoundRobin` | `LBAuto` / `LBRoundRobin` / `LBWeighted` / `LBLowestLatency`. `LBAuto` sends each query to the resolver with the most spare capacity (power of two choices over in-flight queries, latency and loss, within each resolver's learned rate cap); use it for DNS tunnels. |
+| `LoadBalance` | `LBRoundRobin` | `LBAuto` / `LBRoundRobin` / `LBWeighted` / `LBLowestLatency`. `LBAuto` sends each query to one of the best resolvers, by latency and loss, within the rate cap learned of each, in turns; use it for DNS tunnels. |
 | `ProbeInterval` | 5s | How often a `down` resolver is re-tried with its failing query. |
 | `DownAfterFailures` | 8 | Consecutive timeout/network failures before a resolver is moved to `down`. |
 | `RateLimitFloorRPM` | 6 | Hard floor for the cap. |
