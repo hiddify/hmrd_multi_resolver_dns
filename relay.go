@@ -413,6 +413,9 @@ func (r *relay) transmit(a *attempt, now time.Time) {
 		if err == nil && resp != nil {
 			out, err = resp.Pack()
 		}
+		if err == nil && r.opts.TunnelAnswers && emptyAnswer(out) {
+			err = errAttemptTimeout
+		}
 		r.complete(a, out, err)
 	}()
 }
@@ -717,6 +720,9 @@ func (d *dgram) readLoop(conn net.Conn) {
 		if n < 12 {
 			continue
 		}
+		if d.relay.opts.TunnelAnswers && emptyAnswer(buf[:n]) {
+			continue // the real one may still come
+		}
 		id := binary.BigEndian.Uint16(buf)
 		d.mu.Lock()
 		a := d.pending[id]
@@ -729,6 +735,16 @@ func (d *dgram) readLoop(conn net.Conn) {
 		}
 		d.relay.complete(a, append([]byte(nil), buf[:n]...), nil)
 	}
+}
+
+// emptyAnswer reports a NOERROR or NXDOMAIN answer without a record, see
+// Options.TunnelAnswers.
+func emptyAnswer(msg []byte) bool {
+	if len(msg) < 12 {
+		return false
+	}
+	rcode := int(msg[3] & 0x0F)
+	return binary.BigEndian.Uint16(msg[6:]) == 0 && (rcode == dns.RcodeSuccess || rcode == dns.RcodeNameError)
 }
 
 // scan removes the attempts past their timeout and returns them, with the

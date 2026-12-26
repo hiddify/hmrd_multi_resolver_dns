@@ -140,6 +140,14 @@ type Options struct {
 	RelayProbeInterval time.Duration
 	RelayTick          time.Duration
 
+	// TunnelAnswers is for a DNS tunnel, whose server puts at least one record
+	// in every answer: the relay does not take a NOERROR or NXDOMAIN answer
+	// without any for the resolver's, and waits on for the real one. Filters
+	// on the way inject such empty answers, which arrive before the real one
+	// (seen on an Iranian line for part of the TXT queries), and resolvers
+	// that block a zone give them; one that gives nothing else goes down.
+	TunnelAnswers bool
+
 	// The relay learns, per resolver, the query name length past which its
 	// queries are lost, and sends longer names to resolvers that pass them
 	// (namelimit.go). DisableNameLearning turns it off.
