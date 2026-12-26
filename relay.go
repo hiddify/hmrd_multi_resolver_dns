@@ -175,6 +175,10 @@ func (r *relay) Submit(wire []byte, deliver func([]byte)) error {
 // dispatch sends a new query: one attempt (or SpreadCount), plus a probe copy
 // to each down resolver that is due one. With no capacity left it waits.
 func (r *relay) dispatch(f *flight, now time.Time) {
+	if r.queueing() {
+		r.enqueue(f)
+		return
+	}
 	rs, overCap := r.pick(f, now, false)
 	if rs == nil {
 		if r.opts.PacingMaxWait > 0 && r.hasEligible(f) {
@@ -201,6 +205,17 @@ func (r *relay) dispatch(f *flight, now time.Time) {
 	}
 	r.sendCopies(f, rs, now)
 	r.probeDown(f, now)
+}
+
+// queueing reports whether queries wait for a resolver below its ceiling; a new
+// one then waits too, or the polls that come at the right moment would pass them.
+func (r *relay) queueing() bool {
+	if r.opts.MaxQPS <= 0 {
+		return false
+	}
+	r.waitMu.Lock()
+	defer r.waitMu.Unlock()
+	return len(r.waiting) > 0
 }
 
 func (r *relay) spread() int {
@@ -570,6 +585,11 @@ func (r *relay) sweep(now time.Time) {
 	waiting := r.waiting
 	r.waiting = nil
 	r.waitMu.Unlock()
+	if r.opts.MaxQPS > 0 {
+		// The long names carry the tunnel's upload, the short ones are polls, of
+		// which a tunnel sends as many as it can: the long ones go first.
+		slices.SortStableFunc(waiting, func(a, b *flight) int { return b.nameLen - a.nameLen })
+	}
 	var still []*flight
 	for _, f := range waiting {
 		f.mu.Lock()

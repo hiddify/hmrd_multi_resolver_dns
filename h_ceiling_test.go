@@ -51,3 +51,40 @@ func TestH_MaxQPS(t *testing.T) {
 		}
 	}
 }
+
+// Under the ceiling the queries that carry data, with long names, go before the polls.
+func TestH_MaxQPSServesLongNamesFirst(t *testing.T) {
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { _ = w.WriteMsg(txtAnswer(q)) })}
+	go server.ActivateAndServe()
+	defer server.Shutdown()
+	m := New(Options{MaxQPS: 100, LoadBalance: LBAuto, TunnelAnswers: true})
+	defer m.Close()
+	if _, err := m.AddResolver(ResolverConfig{Protocol: ProtoUDP, Address: conn.LocalAddr().String()}); err != nil {
+		t.Fatal(err)
+	}
+	poll, data := txtQuery(t, "a.t.example."), txtQuery(t, "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz.t.example.")
+	var answered atomic.Int64
+	count := func(b []byte) {
+		if b[3]&15 == dns.RcodeSuccess {
+			answered.Add(1)
+		}
+	}
+	for i := range 1000 { // a thousand polls a second, and 50 data queries
+		query, deliver := poll, func([]byte) {}
+		if i%20 == 0 {
+			query, deliver = data, count
+		}
+		if err := m.relay.Submit(query, deliver); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(ceilingWait + 100*time.Millisecond)
+	if n := answered.Load(); n < 48 {
+		t.Fatalf("%d of 50 data queries were answered", n)
+	}
+}
