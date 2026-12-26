@@ -306,6 +306,7 @@ mgr.AddResolver(multidns.ResolverConfig{
 | `DisableAdaptiveTimeout` | false | Always use the resolver's full `Timeout` per attempt. |
 | `MaxAttempts` | 3 | Resolvers one relayed query is sent to, retries and hedges included. |
 | `SpreadCount` | 1 | Copies of every relayed query sent at once to different resolvers; `-1` sends to all. |
+| `MaxQPS` | 0 (none) | The most queries a second to one resolver, whatever the learned caps say. |
 | `TunnelAnswers` | false | Do not take a NOERROR or NXDOMAIN answer without a record: wait on for the real one. For DNS tunnels, whose servers always answer with one, on networks that inject empty answers. |
 | `Duplicate` | 1 | How many times one relayed query may be sent, copies included; every new answer is delivered. For DNS tunnels. |
 | `PacingMaxWait` | 0 | When set, how long a relayed query waits for a resolver under its cap before it is sent anyway. 0 sends at once to the resolver with the most capacity left. |

@@ -131,7 +131,7 @@ func (r *relay) sendCopy(f *flight, now time.Time) {
 	}
 	var free []*resolverState
 	for _, rs := range r.m.pool.snapshot() {
-		if rs.currentState() == stateHealthy && rs.bucket.cap() <= 0 {
+		if rs.currentState() == stateHealthy && rs.bucket.cap() <= 0 && rs.ceiling.available(now) {
 			free = append(free, rs)
 		}
 	}

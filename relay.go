@@ -182,7 +182,11 @@ func (r *relay) dispatch(f *flight, now time.Time) {
 		}
 		rs, overCap = r.pick(f, now, true)
 		if rs == nil {
-			r.fail(f)
+			if r.opts.MaxQPS > 0 && r.hasEligible(f) {
+				r.enqueue(f)
+			} else {
+				r.fail(f)
+			}
 			return
 		}
 	}
@@ -220,7 +224,7 @@ func (r *relay) probeDown(f *flight, now time.Time) {
 		if last != 0 && now.Sub(time.Unix(0, last)) < r.opts.RelayProbeInterval {
 			continue
 		}
-		if !rs.lastProbe.CompareAndSwap(last, now.UnixNano()) {
+		if !rs.ceiling.available(now) || !rs.lastProbe.CompareAndSwap(last, now.UnixNano()) {
 			continue
 		}
 		r.send(f, rs, now, true, true)
@@ -265,6 +269,9 @@ func (r *relay) pick(f *flight, now time.Time, force bool) (*resolverState, bool
 		if len(eligible) == 0 {
 			return nil, false
 		}
+	}
+	if eligible = underCeiling(eligible, now); len(eligible) == 0 {
+		return nil, false
 	}
 	eligible = r.byNameLimit(eligible, f.nameLen, now)
 
@@ -382,6 +389,7 @@ func (r *relay) send(f *flight, rs *resolverState, now time.Time, probe, overCap
 // transmit sends a's query to a's resolver.
 func (r *relay) transmit(a *attempt, now time.Time) {
 	rs := a.rs
+	rs.ceiling.take(now)
 	a.sent = now
 	a.timeout = rs.attemptTimeout()
 	a.hedgeAfter = rs.hedgeDelay()
@@ -590,10 +598,11 @@ func (r *relay) sweep(now time.Time) {
 			r.fail(f)
 			continue
 		}
-		force := now.Sub(f.created) >= r.opts.PacingMaxWait
+		age := now.Sub(f.created)
+		force := age >= r.opts.PacingMaxWait
 		rs, overCap := r.pick(f, now, force)
 		if rs == nil {
-			if force {
+			if force && (r.opts.MaxQPS <= 0 || age >= ceilingWait || !r.hasEligible(f)) {
 				r.fail(f)
 			} else {
 				still = append(still, f)

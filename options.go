@@ -140,6 +140,14 @@ type Options struct {
 	RelayProbeInterval time.Duration
 	RelayTick          time.Duration
 
+	// MaxQPS is the most queries a second the relay sends to one resolver,
+	// copies and probes included (0: no limit). The caps above are learned
+	// from refusals and drops; this one is for resolvers that say nothing
+	// before they stop answering a client that asks too much: Google's answers
+	// no name of the domain for a quarter of an hour. A query that finds every
+	// resolver at it waits up to ceilingWait, then fails.
+	MaxQPS int
+
 	// TunnelAnswers is for a DNS tunnel, whose server puts at least one record
 	// in every answer: the relay does not take a NOERROR or NXDOMAIN answer
 	// without any for the resolver's, and waits on for the real one. Filters

@@ -127,6 +127,8 @@ type resolverState struct {
 	recentLoss slidingCounter
 
 	bucket *tokenBucket
+	// ceiling is Options.MaxQPS, nil without
+	ceiling *ceiling
 
 	// latencyEWMANanos is the EWMA of successful Exchange latencies, in
 	// nanoseconds. Stored atomically so candidate selection (sort) can read
@@ -159,6 +161,9 @@ func newResolverState(id string, cfg ResolverConfig, up upstream, opts *Options)
 		up:     up,
 		opts:   opts,
 		bucket: newTokenBucket(cfg.InitialRPM),
+	}
+	if opts.MaxQPS > 0 {
+		rs.ceiling = newCeiling(opts.MaxQPS)
 	}
 	rs.state.Store(int32(stateHealthy))
 	return rs
